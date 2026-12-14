@@ -1,0 +1,171 @@
+# Sealed-build workflow for bcprov-jdk15on 1.51 (authored by the sealer:
+# bc-java 1.51 ships no GitHub Actions / Travis CI of its own).
+#
+# Mirrors the project's own Ant build (ant/jdk15+.xml -> ant/bc+-build.xml):
+#   * artifact: Oracle JDK 7 (the public jar's manifest says
+#     "Originally-Created-By: 24.51-b03 (Oracle Corporation)" = JDK 7u51,
+#     javac -source/-target 1.5) + Ant 1.8.4, `build-provider`, then the
+#     pack200 --repack that upstream's `pack200-on` target applies (needs
+#     lib/Pack200Task.jar, which the source tree does not ship);
+#     The source tree carries UTF-8 bytes (EF BF BD) in two pqc/gmss string
+#     literals, so javac must read sources as UTF-8 (the release machine's
+#     locale) or those two classes differ from the public jar.
+#     The public jar's OSGi headers come from BC's private bnd wrap step
+#     (Tool: Bnd-2.2.0), which is not in the tree; the main manifest section
+#     of the public Maven Central jar is grafted onto ours before the repack.
+#   * tests: upstream's `test` target (JUnit batchtest over every AllTests
+#     suite) on Zulu OpenJDK 7 (same Java 7 generation the release used) --
+#     Oracle's javax.crypto refuses an unsigned locally built provider jar,
+#     OpenJDK does not enforce JCE jar signing.
+# The javadoc sub-targets are dropped from a throw-away copy of
+# ant/jdk15+.xml (ant/seal15+.xml); they add nothing to any jar.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Comma/space separated fully-qualified JUnit suite classes (e.g. org.bouncycastle.crypto.test.AllTests); empty = full suite"
+        required: false
+        default: ""
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      JDK7: /opt/seal-tools/jdk1.7.0_80
+      JDK7T: /opt/seal-tools/zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+      ANT_HOME: /opt/seal-tools/apache-ant-1.8.4
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache toolchain downloads
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/seal-tools
+          key: bc-ant-tools-${{ runner.os }}-${{ runner.arch }}-jdk7u80-zulu7u352-ant184-junit382-mail14-pubmf-v2
+
+      - name: Install toolchain (Oracle JDK 7u80, Zulu OpenJDK 7u352, Ant 1.8.4)
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /opt/seal-tools && sudo chown "$(id -u):$(id -g)" /opt/seal-tools
+          cd /opt/seal-tools
+          curl -fsSL -o jdk7.tgz https://repo.huaweicloud.com/java/jdk/7u80-b15/jdk-7u80-linux-x64.tar.gz
+          echo "bad9a731639655118740bee119139c1ed019737ec802a630dd7ad7aab4309623  jdk7.tgz" | sha256sum -c -
+          tar xzf jdk7.tgz && rm jdk7.tgz
+          curl -fsSL -o zulu7.tgz https://cdn.azul.com/zulu/bin/zulu7.56.0.11-ca-jdk7.0.352-linux_x64.tar.gz
+          tar xzf zulu7.tgz && rm zulu7.tgz
+          # Tests use 256-bit keys through the BC provider.
+          echo "crypto.policy=unlimited" >> "$JDK7T/jre/lib/security/java.security"
+          # Public reference jar: only its MANIFEST main section (OSGi headers) is used.
+          curl -fsSL -o pub-bcprov-jdk15on-1.51.jar https://repo1.maven.org/maven2/org/bouncycastle/bcprov-jdk15on/1.51/bcprov-jdk15on-1.51.jar
+          curl -fsSL -o ant.tgz https://archive.apache.org/dist/ant/binaries/apache-ant-1.8.4-bin.tar.gz
+          tar xzf ant.tgz && rm ant.tgz
+          mkdir -p jars
+          curl -fsSL -o jars/junit.jar https://repo1.maven.org/maven2/junit/junit/3.8.2/junit-3.8.2.jar
+          curl -fsSL -o jars/mail.jar https://repo1.maven.org/maven2/javax/mail/mail/1.4/mail-1.4.jar
+          curl -fsSL -o jars/activation.jar https://repo1.maven.org/maven2/javax/activation/activation/1.1.1/activation-1.1.1.jar
+          cp jars/junit.jar "$ANT_HOME/lib/junit.jar"
+          ls -l /opt/seal-tools /opt/seal-tools/jars
+
+      - name: Place test/compile jars where bc-build.properties expects them
+        shell: bash
+        run: |
+          set -euo pipefail
+          for d in junit javamail jaf; do sudo mkdir -p /opt/$d; done
+          sudo cp /opt/seal-tools/jars/junit.jar /opt/junit/junit.jar
+          sudo cp /opt/seal-tools/jars/mail.jar /opt/javamail/mail.jar
+          sudo cp /opt/seal-tools/jars/activation.jar /opt/jaf/activation.jar
+          "$JDK7/bin/java" -version
+          "$JDK7T/bin/java" -version
+          JAVA_HOME="$JDK7" "$ANT_HOME/bin/ant" -version
+
+      - name: Build bcprov-jdk15on jar (Oracle JDK 7, ant build-provider + OSGi manifest + pack200 repack)
+        shell: bash
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+          JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JDK7" PATH="$JDK7/bin:$ANT_HOME/bin:$PATH"
+          sed -e '/target="javadoc-/d' ant/jdk15+.xml > ant/seal15+.xml
+          ant -f ant/seal15+.xml build-provider
+          JAR=build/artifacts/jdk1.5/jars/bcprov-jdk15on-151.jar
+          # Graft the public jar's main manifest section (OSGi Bundle-*/Export-/Import-Package).
+          rm -rf seal-mf && mkdir -p seal-mf/x
+          unzip -q -o /opt/seal-tools/pub-bcprov-jdk15on-1.51.jar META-INF/MANIFEST.MF -d seal-mf/pub
+          awk '/^\r?$/{exit} {print}' seal-mf/pub/META-INF/MANIFEST.MF > seal-mf/main.mf
+          printf '\r\n' >> seal-mf/main.mf
+          grep -q '^Bundle-SymbolicName' seal-mf/main.mf
+          grep -q '^Export-Package' seal-mf/main.mf
+          if grep -q '^Name:' seal-mf/main.mf; then echo "unexpected per-entry section"; exit 1; fi
+          (cd seal-mf/x && unzip -q "$GITHUB_WORKSPACE/$JAR")
+          rm -f seal-mf/x/META-INF/MANIFEST.MF seal-mf/x/META-INF/*.SF seal-mf/x/META-INF/*.DSA seal-mf/x/META-INF/*.RSA
+          mkdir -p seal-dist
+          jar cfm seal-dist/bcprov-jdk15on-1.51.jar seal-mf/main.mf -C seal-mf/x .
+          pack200 --repack --segment-limit=-1 seal-dist/bcprov-jdk15on-1.51.jar
+          unzip -p seal-dist/bcprov-jdk15on-1.51.jar META-INF/MANIFEST.MF | grep -E '^(Bundle-SymbolicName|Bundle-Version)'
+          unzip -l seal-dist/bcprov-jdk15on-1.51.jar | tail -1
+          # pkix/pg/mail/lw/test jars the upstream `test` target puts on its classpath
+          ant -f ant/seal15+.xml build
+
+      - name: Upload bcprov-jdk15on jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: bcprov-jdk15on-1.51
+          path: seal-dist/bcprov-jdk15on-1.51.jar
+          if-no-files-found: error
+
+      - name: Run upstream JUnit suite (ant test, Zulu OpenJDK 7)
+        shell: bash
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+          JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JDK7T" PATH="$JDK7T/bin:$ANT_HOME/bin:$PATH"
+          # Recompile the test classes under UTF-8 (non-ASCII password literals).
+          rm -rf build/bctest-jdk15on-*/classes build/artifacts/jdk1.5/reports/xml/TEST-*.xml
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            for t in $(echo "$TEST_FILTER" | tr ',' ' '); do
+              ant -f ant/seal15+.xml test -Dtestcase="$t"
+            done
+          else
+            ant -f ant/seal15+.xml test
+          fi
+
+      - name: Test summary (fails on any failure/error or zero suites)
+        if: always()
+        shell: bash
+        run: |
+          python3 -I - build/artifacts/jdk1.5/reports/xml <<'EOF'
+          import glob, os, sys
+          import xml.etree.ElementTree as ET
+          d = sys.argv[1]
+          files = sorted(glob.glob(os.path.join(d, "TEST-*.xml")))
+          tot = fail = err = 0
+          bad = []
+          for f in files:
+              r = ET.parse(f).getroot()
+              t, fl, er = int(r.get("tests", 0)), int(r.get("failures", 0)), int(r.get("errors", 0))
+              tot, fail, err = tot + t, fail + fl, err + er
+              print("SUITE %-70s tests=%4d failures=%d errors=%d" % (r.get("name"), t, fl, er))
+              for tc in r.iter("testcase"):
+                  for k in ("failure", "error"):
+                      e = tc.find(k)
+                      if e is not None:
+                          msg = (e.get("message") or "").replace("\n", " ")[:300]
+                          bad.append("%s %s.%s: %s" % (k.upper(), tc.get("classname"), tc.get("name"), msg))
+          for b in bad:
+              print(b)
+          print("Skipped tests: 0 (JUnit 3 suites, ant junit task reports no skips)")
+          print("Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Suites: %d" % (tot, tot - fail - err, fail, err, len(files)))
+          sys.exit(1 if (not files or tot == 0 or fail or err) else 0)
+          EOF
